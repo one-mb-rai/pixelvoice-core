@@ -18,6 +18,10 @@ pub enum SttBackend {
     /// Single-pass audio transcription + Rambler cleanup via Google Gemini API.
     #[default]
     Gemini,
+    /// 100% offline transcription via whisper.cpp + Rust Rambler cleanup.
+    LocalWhisper,
+    /// Offline whisper.cpp transcription followed by Gemini Rambler cleanup (falls back offline if no key).
+    HybridWhisperGemini,
     /// OpenAI-compatible Whisper transcription + optional Chat Completions cleanup.
     OpenAiCompatible,
     /// Offline deterministic test/mock backend (useful for UI testing without API keys).
@@ -45,6 +49,8 @@ pub struct AppConfig {
     pub api_base_url: String,
     pub model: String,
     pub stt_model: String,
+    pub whisper_model_path: String,
+    pub whisper_cli_path: String,
     pub language_hint: String,
     pub custom_instruction: String,
     pub hide_on_password_fields: bool,
@@ -64,6 +70,8 @@ impl Default for AppConfig {
             api_base_url: "https://generativelanguage.googleapis.com".to_string(),
             model: "gemini-2.5-flash".to_string(),
             stt_model: "whisper-1".to_string(),
+            whisper_model_path: String::new(),
+            whisper_cli_path: String::new(),
             language_hint: "en".to_string(),
             custom_instruction: String::new(),
             hide_on_password_fields: true,

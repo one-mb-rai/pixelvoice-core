@@ -1,3 +1,7 @@
+use std::path::Path;
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde_json::{json, Value};
@@ -15,6 +19,10 @@ pub enum SttError {
     EmptyAudio,
     #[error("API key is missing for backend {0:?}")]
     MissingApiKey(SttBackend),
+    #[error("local Whisper model missing or not found: {0}")]
+    MissingWhisperModel(String),
+    #[error("local Whisper error: {0}")]
+    LocalWhisper(String),
     #[error("network request failed: {0}")]
     Http(String),
     #[error("unexpected provider response: {0}")]
@@ -36,6 +44,25 @@ pub fn transcribe_and_refine(
             format!("um test dictation captured {secs:.1} seconds")
         }
         SttBackend::Gemini => transcribe_with_gemini(pcm16_16k, config)?,
+        SttBackend::LocalWhisper => transcribe_with_local_whisper(pcm16_16k, config)?,
+        SttBackend::HybridWhisperGemini => {
+            let raw = transcribe_with_local_whisper(pcm16_16k, config)?;
+            if config.mode == DictationMode::Rambler
+                && !config.api_key.trim().is_empty()
+                && !raw.trim().is_empty()
+            {
+                let prompt = format!(
+                    "{}\nRaw transcript:\n{raw}",
+                    build_rambler_gemini_prompt(config)
+                );
+                match generate_text_gemini(&prompt, config) {
+                    Ok(refined) if !refined.trim().is_empty() => refined,
+                    Ok(_) | Err(_) => raw,
+                }
+            } else {
+                raw
+            }
+        }
         SttBackend::OpenAiCompatible => transcribe_with_openai(pcm16_16k, config)?,
     };
 
@@ -53,10 +80,179 @@ pub fn rewrite_text(
     }
     let prompt = build_rewrite_prompt(text, tone);
     match config.backend {
-        SttBackend::Mock => Ok(text.trim().to_string()),
-        SttBackend::Gemini => generate_text_gemini(&prompt, config),
+        SttBackend::Mock | SttBackend::LocalWhisper => Ok(text.trim().to_string()),
+        SttBackend::Gemini | SttBackend::HybridWhisperGemini => {
+            generate_text_gemini(&prompt, config)
+        }
         SttBackend::OpenAiCompatible => generate_text_openai(&prompt, config),
     }
+}
+
+fn transcribe_with_local_whisper(
+    pcm16_16k: &[i16],
+    config: &AppConfig,
+) -> Result<String, SttError> {
+    let model_path = config.whisper_model_path.trim();
+    if model_path.is_empty() || !Path::new(model_path).is_file() {
+        return Err(SttError::MissingWhisperModel(
+            if model_path.is_empty() {
+                "whisper_model_path is empty".to_string()
+            } else {
+                model_path.to_string()
+            },
+        ));
+    }
+
+    #[cfg(feature = "local-whisper")]
+    {
+        return local_whisper_in_process(pcm16_16k, model_path, &config.language_hint);
+    }
+
+    #[cfg(not(feature = "local-whisper"))]
+    {
+        local_whisper_via_cli(pcm16_16k, model_path, config)
+    }
+}
+
+#[cfg(feature = "local-whisper")]
+fn local_whisper_in_process(
+    pcm16_16k: &[i16],
+    model_path: &str,
+    language_hint: &str,
+) -> Result<String, SttError> {
+    use std::sync::{Mutex, OnceLock};
+    use whisper_rs::{
+        convert_integer_to_float_audio, FullParams, SamplingStrategy, WhisperContext,
+        WhisperContextParameters,
+    };
+
+    static CACHE: OnceLock<Mutex<Option<(String, WhisperContext)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+
+    let mut guard = cache
+        .lock()
+        .map_err(|_| SttError::LocalWhisper("whisper context lock poisoned".into()))?;
+
+    let needs_reload = match guard.as_ref() {
+        Some((cached_path, _)) => cached_path != model_path,
+        None => true,
+    };
+    if needs_reload {
+        let ctx = WhisperContext::new_with_params(model_path, WhisperContextParameters::default())
+            .map_err(|e| SttError::LocalWhisper(format!("failed to load model: {e}")))?;
+        *guard = Some((model_path.to_string(), ctx));
+    }
+
+    let (_, ctx) = guard
+        .as_ref()
+        .ok_or_else(|| SttError::LocalWhisper("whisper context missing".into()))?;
+
+    let mut state = ctx
+        .create_state()
+        .map_err(|e| SttError::LocalWhisper(format!("failed to create state: {e}")))?;
+
+    let mut f32_samples = vec![0.0f32; pcm16_16k.len()];
+    convert_integer_to_float_audio(pcm16_16k, &mut f32_samples)
+        .map_err(|e| SttError::LocalWhisper(e.to_string()))?;
+
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    let lang = language_hint.trim();
+    if !lang.is_empty() && !lang.eq_ignore_ascii_case("auto") {
+        params.set_language(Some(lang));
+    }
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+
+    state
+        .full(params, &f32_samples)
+        .map_err(|e| SttError::LocalWhisper(format!("inference failed: {e}")))?;
+
+    let mut out = String::new();
+    for segment in state.as_iter() {
+        let text = segment
+            .to_str_lossy()
+            .map_err(|e| SttError::LocalWhisper(e.to_string()))?;
+        out.push_str(&text);
+    }
+    Ok(out.trim().to_string())
+}
+
+#[cfg(not(feature = "local-whisper"))]
+fn local_whisper_via_cli(
+    pcm16_16k: &[i16],
+    model_path: &str,
+    config: &AppConfig,
+) -> Result<String, SttError> {
+    let cli = resolve_whisper_cli(&config.whisper_cli_path).ok_or_else(|| {
+        SttError::LocalWhisper(
+            "binary built without `local-whisper` feature and no `whisper-cli` executable found"
+                .into(),
+        )
+    })?;
+
+    let wav_bytes = encode_wav_pcm16(pcm16_16k, TARGET_SAMPLE_RATE);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_wav = std::env::temp_dir().join(format!("pixelvoice-{nanos}.wav"));
+    std::fs::write(&tmp_wav, &wav_bytes)
+        .map_err(|e| SttError::LocalWhisper(format!("failed to write temp wav: {e}")))?;
+
+    let mut cmd = Command::new(&cli);
+    cmd.arg("-m")
+        .arg(model_path)
+        .arg("-f")
+        .arg(&tmp_wav)
+        .arg("-nt")
+        .arg("-np");
+
+    let lang = config.language_hint.trim();
+    if !lang.is_empty() && !lang.eq_ignore_ascii_case("auto") {
+        cmd.arg("-l").arg(lang);
+    }
+
+    let output = cmd.output();
+    let _ = std::fs::remove_file(&tmp_wav);
+
+    let output = output
+        .map_err(|e| SttError::LocalWhisper(format!("failed to launch `{cli}`: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(SttError::LocalWhisper(format!(
+            "whisper-cli exited with {}: {}",
+            output.status,
+            stderr.trim()
+        )));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[cfg(not(feature = "local-whisper"))]
+fn resolve_whisper_cli(configured: &str) -> Option<String> {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        return Some(trimmed.to_string());
+    }
+    let candidates = if cfg!(windows) {
+        ["whisper-cli.exe", "main.exe"]
+    } else {
+        ["whisper-cli", "whisper-cpp"]
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in candidates {
+                let sibling = dir.join(name);
+                if sibling.is_file() {
+                    return Some(sibling.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    Some(candidates[0].to_string())
 }
 
 fn transcribe_with_gemini(pcm16_16k: &[i16], config: &AppConfig) -> Result<String, SttError> {
@@ -246,4 +442,30 @@ fn append_multipart_file(
     );
     buf.extend_from_slice(data);
     buf.extend_from_slice(b"\r\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_whisper_requires_existing_model_file() {
+        let cfg = AppConfig {
+            backend: SttBackend::LocalWhisper,
+            whisper_model_path: "/nonexistent/ggml-base.en.bin".into(),
+            ..AppConfig::default()
+        };
+        let err = transcribe_and_refine(&[100i16; 1600], &cfg).unwrap_err();
+        assert!(matches!(err, SttError::MissingWhisperModel(_)));
+    }
+
+    #[test]
+    fn parses_hybrid_whisper_gemini_config() {
+        let cfg = AppConfig::from_json_or_default(
+            r#"{"backend":"hybrid_whisper_gemini","whisper_model_path":"C:/models/ggml-base.en.bin"}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.backend, SttBackend::HybridWhisperGemini);
+        assert_eq!(cfg.whisper_model_path, "C:/models/ggml-base.en.bin");
+    }
 }
